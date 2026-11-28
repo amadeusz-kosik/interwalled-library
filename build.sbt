@@ -30,7 +30,7 @@ lazy val root = (project in file("."))
 
 
 val ScalaTestVersion = "3.2.20"
-val SparkVersion = "4.2.0"
+val SparkVersion = "4.1.1"
 
 ThisBuild / libraryDependencies += "org.scalatest"      %% "scalatest"    % ScalaTestVersion
 ThisBuild / libraryDependencies += "org.apache.spark"   %% "spark-core"   % SparkVersion      % Provided

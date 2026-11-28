@@ -1,14 +1,13 @@
-package me.kosik.interwalled.spark
+ package me.kosik.interwalled.spark
 
 import me.kosik.interwalled.ailist.{AIList, AIListBuilder, Configuration, Interval}
 import me.kosik.interwalled.spark.IntervalJoin.{DatabaseQueryChoice, JoinedDS}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.types.{DataTypes, StructField, StructType}
-import org.apache.spark.sql.{Column, DataFrame, Dataset, Encoder, SparkSession, functions => F}
+import org.apache.spark.sql.{DataFrame, Dataset, Encoder, SparkSession, functions => F}
 import org.apache.spark.storage.StorageLevel
 
-import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 
 
@@ -19,7 +18,7 @@ object IntervalJoin {
      * Maximum number of rows in the database (AIList) that allows running broadcast join.
      *  Broadcast is faster than fully distributed join, but require lower memory usage.
      */
-    thresholdBroadcastJoinRowsCount: Long = 10_000_000L,
+    thresholdBroadcastJoinRowsCount: Long = 1_000_000L,
 
     /**
      * Maximum number of distinct values of key column that allows splitting the dataset per
@@ -32,18 +31,18 @@ object IntervalJoin {
      * Maximum number of rows per group. If both this and @ThresholdBroadcastJoinRowsCount thresholds are exceeded,
      *  the exceeding groups (defined by key column) will be split into smaller ones.
      */
-    thresholdGroupSplit: Long = 1_000_000,
+    thresholdGroupSplit: Long = 1_000,
 
     /**
      * Maximum number of rows per group in query. If a group exceeds this, it will be split on query side and multiplied
      *  on the database side (salted). This does not apply to broadcast join.
      */
-    thresholdSaltQuery: Long = 100_000,
+    thresholdSaltQuery: Long = 10_000,
 
     /**
      * Maximum number of rows per single batch in the database dataset.
      */
-    thresholdDatabaseBatchSize: Long = 1_000_000
+    thresholdDatabaseBatchSize: Long = 5_000_000
   )
 
   case class DatabaseQueryChoice(
@@ -68,6 +67,10 @@ object IntervalJoin {
     )), nullable = false)
   ))
 
+  def toDataFrame(joinedDS: JoinedDS): DataFrame = {
+    joinedDS.toDF("key", "lhs_from", "lhs_to", "rhs_from", "rhs_to")
+  }
+
   def toStrictDataFrame(joinedDS: JoinedDS)(implicit sparkSession: SparkSession): DataFrame = {
     sparkSession.createDataFrame(
       joinedDS
@@ -90,7 +93,6 @@ object IntervalJoin {
 }
 
 class IntervalJoin(configuration: IntervalJoin.Configuration) extends Serializable with Logging {
-
   // FIXME: this function has no description
   def join(lhs: DataFrame, rhs: DataFrame)(implicit sparkSession: SparkSession): (List[String], JoinedDS) = {
     import sparkSession.implicits._
@@ -185,84 +187,117 @@ class IntervalJoin(configuration: IntervalJoin.Configuration) extends Serializab
   private def runRankedIntervalJoin(inputData: DatabaseQueryChoice, eventLog: ListBuffer[String])(implicit sparkSession: SparkSession): JoinedDS = {
     import sparkSession.implicits._
 
-    /* Database batches count:
-       Compute the number of batches to split the database into.
-       Each batch is at most ${configuration.thresholdDatabaseBatchSize} rows in total. Rows are assigned to batches
-       at random, by the result of a hash function (built-in hash function from Apache Spark).
-     */
-    val databaseBatchesCount = ((inputData.databaseCount - 1) / configuration.thresholdDatabaseBatchSize).toInt + 1
-    eventLog += s"Database batches count: $databaseBatchesCount."
+    val databaseDF  = inputData.database
 
-    /* Query groups sizes:
-       Count all rows in the query (larger input datasets) dataset per key. Return dictionary of key -> rows count.
-     */
-    val queryGroupsSizes = computeGroupsSizes(inputData.query)
-    eventLog += s"Query ranks: ${queryGroupsSizes.size}"
+    val databaseMasterBatches = ((inputData.databaseCount - 1) / configuration.thresholdDatabaseBatchSize).toInt + 1
+    eventLog += s"Database batches count: $databaseMasterBatches."
 
-    /* Database batches:
-       Add `__batch` column containing batch id assigned as described above.
-     */
-    val fullDatabaseDF =
-      prepareFullDatabase(inputData.database, databaseBatchesCount).cache()
+    val batchedDatabaseDF = if(databaseMasterBatches > 1) {
+      databaseDF
+        .withColumn("__hash",   F.hash(F.col("key"), F.col("from"), F.col("to")))
+        .withColumn("__batch",  F.abs(F.col("__hash")) % F.lit(databaseMasterBatches))
+        .persist(StorageLevel.MEMORY_AND_DISK)
+    } else {
+      databaseDF
+        .withColumn("__hash",   F.lit(0))
+        .withColumn("__batch",  F.lit(0))
+    }
 
-    /* Query:
-       Add `__salt` column, representing salt: random integer value from [0, (group count / salt threshold)).
-       Large groups are split on the query side and duplicated on the database one.
-     */
-    val fullQueryDF =
-      prepareFullQuery(inputData.query, queryGroupsSizes).cache()
+    // Prepare queryDS
+    val queryRanks = inputData.query
+      .groupBy("key")
+      .agg(F.count("*").as("lookup_count"))
+      .collect()
+      .map(row => (row.getAs[String]("key"), row.getAs[Long]("lookup_count")))
+      .toMap
 
-    /* Batches loop:
-       Compute each database batch and union them all at the end.
-     */
-    val batchedResults = (0 until databaseBatchesCount) map { databaseBatchIndex =>
-      val databaseBatchDF = fullDatabaseDF
+    val queryRanksBroadcast = sparkSession.sparkContext.broadcast(queryRanks)
+    eventLog += s"Query ranks: ${queryRanks.size}"
+
+    val queryDS = inputData.query
+      .join(queryRanks.toList.toDF("key", "lookup_count"), Array("key"))
+      .withColumn("__salt", F.floor(F.rand() * F.col("lookup_count") / F.lit(configuration.thresholdSaltQuery)).cast(DataTypes.IntegerType))
+      .select("key", "__salt", "from", "to")
+      .cache()
+
+    // Split database into batches
+    val batchedResults = (0 until databaseMasterBatches) map { databaseBatchIndex =>
+      val databaseBatchDF = batchedDatabaseDF
         .filter(F.col("__batch") === F.lit(databaseBatchIndex))
+        .drop("__batch", "__hash")
 
-      /* Database groups sizes:
-         See _Query groups sizes_. Return dictionary of key -> rows count.
-      */
-      val databaseGroupsSizes =
-        computeGroupsSizes(databaseBatchDF)
+      val groupsCounts = databaseBatchDF
+        .groupBy("key")
+        .count().as("rows_count")
+        .collect()
 
-      /* Ranked database:
-         On a per-key basis, split each set of rows into max of ${configuration.thresholdGroupSplit}. Split is done
-         after sorting rows, not at random.
-         The databaseRanks variable contains stats for each (key, rank) tuple: MIN(from) and MAX(to) values
-         for better interval pruning.
-       */
-      val rankedDatabaseDF =
-        addRankBatchColumn(databaseBatchDF, databaseGroupsSizes)
-      val databaseRanks: Map[String, Array[(Int, Long, Long)]] =
-        computeRanks(rankedDatabaseDF)
-      eventLog += s"Database ranks: ${databaseRanks.values.map(_.length).sum}"
+      val groupsToSplit = groupsCounts
+        .filter(r => r.getLong(1) > configuration.thresholdGroupSplit)
+        .map(r => r.getString(0))
+        .toList
 
-      /* AILists:
-         Create AILists from the database:
-         - repartition the data by bucket and key,
-         - create the AILists on per-partition basis,
-         - flatten the structure so each row contains only one AIList instance,
-         - duplicate rows for salting (done on the query side).
-       */
-      val readyDatabaseDF =
-        prepareRankedDatabase(rankedDatabaseDF, queryGroupsSizes)
+      val rankedDatabaseDF = databaseBatchDF
+        .withColumn("__rank",
+          F.when(F.col("key").isin(groupsToSplit.toArray: _*),
+              F.dense_rank().over(Window.partitionBy("key").orderBy(F.col("from").asc, F.col("to").asc)))
+            .otherwise(F.lit(0))
+        )
+        .withColumn("__bucket", (F.col("__rank") / F.lit(configuration.thresholdGroupSplit)).cast(DataTypes.IntegerType))
+        .drop("__rank")
+        .persist(StorageLevel.MEMORY_AND_DISK)
 
-      /* Queries:
-         Prepare query rows for joining:
-         - remove rows that would not join on anything from the database based on `databaseRanks`,
-         - group query rows per bucket and key.
-       */
-      val readyQueryDF =
-        prepareRankedQuery(fullQueryDF, databaseRanks)
+      val ranks = rankedDatabaseDF
+        .groupBy("key", "__bucket")
+        .agg(F.min("from").as("min_from"), F.max("to").as("max_to"))
+        .collect()
+        .map(row => (row.getAs[String]("key"), row.getAs[Int]("__bucket"), row.getAs[Long]("min_from"), row.getAs[Long]("max_to")))
 
-      /* Join
-         Perform the join itself:
-         - cogroup rows based on key, bucket and salt,
-         - run AIList overlapping on each partition,
-         - flatten the results.
-       */
-      val joinedDS = readyDatabaseDF
-        .joinWith(readyQueryDF, allPredicate(readyDatabaseDF, readyQueryDF, List("key", "__bucket", "__salt")))
+      val ranksBroadcast = sparkSession.sparkContext.broadcast(ranks)
+      eventLog += s"Database ranks: ${ranks.length}"
+
+      val aiListsDS = rankedDatabaseDF
+        .select("key", "__bucket", "from", "to")
+        .repartition(F.col("key"), F.col("__bucket"))
+        .mapPartitions { dbRowsIterator =>
+          val groupedDatabaseData = dbRowsIterator.toArray
+            .map(row => (row.getAs[String]("key"), row.getAs[Int]("__bucket")) -> Interval(row.getAs[Long]("from"), row.getAs[Long]("to")))
+            .groupBy { case (keys, _) => keys }
+            .map { case (keys, values) => (keys, values.map { case (_, interval) => interval }) }
+
+          val aiLists = groupedDatabaseData.map { case (keys, rows) =>
+            keys -> AIListBuilder.build(Configuration.apply(), rows)
+          }
+
+          aiLists.iterator
+        }
+        .flatMap { case ((key, bucket), lists) =>
+          lists.map(list => (key, bucket, list))
+        }
+        .flatMap { case (key, bucket, list) =>
+          val lookupCount: Long = queryRanksBroadcast.value.getOrElse(key, 1)
+          (0 to (lookupCount / configuration.thresholdSaltQuery).toInt)
+            .toArray
+            .map(salt => (key, bucket, salt, list))
+        }
+        .repartition(F.col("_1"), F.col("_2"), F.col("_3"))
+
+      val preparedQueryDS = queryDS
+        .join(queryRanks.toList.toDF("key", "lookup_count"), Array("key"))
+        .withColumn("__salt", F.floor(F.rand() * F.col("lookup_count") / F.lit(configuration.thresholdSaltQuery)).cast(DataTypes.IntegerType))
+        .select("key", "__salt", "from", "to")
+        .flatMap { row =>
+          ranksBroadcast
+            .value
+            .filter { case (key, _, minFrom, maxTo) => row.getAs[String]("key") == key && row.getAs[Long]("from") <= maxTo && row.getAs[Long]("to") >= minFrom }
+            .map { case (key, bucket, _, _) => (key, bucket, row.getAs[Int]("__salt"), row.getAs[Long]("from"), row.getAs[Long]("to"))}
+        }
+        .toDF("key", "__bucket", "__salt", "from", "to")
+        .repartition(F.col("key"), F.col("__bucket"), F.col("__salt"))
+        .groupBy("key", "__bucket", "__salt")
+        .agg(F.collect_list(F.struct(F.col("from"), F.col("to"))).as("__queries"))
+
+      val joinedDS = aiListsDS
+        .joinWith(preparedQueryDS, (aiListsDS.col("_1") === preparedQueryDS.col("key")) and (aiListsDS.col("_2") === preparedQueryDS.col("__bucket")) and (aiListsDS.col("_3") === preparedQueryDS.col("__salt")))
         .as[((String, Int, Int, AIList), (String, Int, Int, List[(Long, Long)]))]
         .mapPartitions { rows => rows.flatMap { case ((key, _, _, aiList), (_, _, _, queries)) =>
           queries.flatMap { case (qFrom, qTo) =>
@@ -280,89 +315,6 @@ class IntervalJoin(configuration: IntervalJoin.Configuration) extends Serializab
 
   // -------------------------------------------------------------------------------------------------------------------
 
-  private def prepareFullDatabase(inputDatabaseDF: DataFrame, batchesCount: Int): DataFrame = {
-    if(batchesCount > 1) {
-      inputDatabaseDF
-        .withColumn("__hash",   F.hash(F.col("key"), F.col("from"), F.col("to")))
-        .withColumn("__batch",  F.abs(F.col("__hash")) % F.lit(batchesCount))
-    } else {
-      inputDatabaseDF
-        .withColumn("__hash",   F.lit(0))
-        .withColumn("__batch",  F.lit(0))
-    }
-  }
-
-  private def prepareFullQuery(inputQueryDF: DataFrame, queryGroupsSizes: Map[String, Long]): DataFrame = {
-    import inputQueryDF.sparkSession.implicits._
-
-    inputQueryDF
-      .join(queryGroupsSizes.toList.toDF("key", "lookup_count"), Array("key"))
-      .withColumn("__salt", F.floor(F.rand() * F.col("lookup_count") / F.lit(configuration.thresholdSaltQuery)).cast(DataTypes.IntegerType))
-      .select("key", "__salt", "from", "to")
-  }
-
-  private def prepareRankedDatabase(rankedDatabaseDF: DataFrame, queryGroupsSizes: Map[String, Long])(implicit sparkSession: SparkSession): DataFrame = {
-    import sparkSession.implicits._
-
-    val queryGroupsSizesBroadcast =
-      sparkSession.sparkContext.broadcast(queryGroupsSizes)
-
-    rankedDatabaseDF
-      .select("key", "__bucket", "from", "to")
-      .repartition(F.col("key"), F.col("__bucket"))
-      .mapPartitions { dbRowsIterator =>
-        val groupedDatabaseData = dbRowsIterator.toArray
-          .map(row => (row.getAs[String]("key"), row.getAs[Int]("__bucket")) -> Interval(row.getAs[Long]("from"), row.getAs[Long]("to")))
-          .groupBy { case (keys, _) => keys }
-          .map { case (keys, values) => (keys, values.map { case (_, interval) => interval }) }
-
-        val aiLists = groupedDatabaseData.map { case (keys, rows) =>
-          keys -> AIListBuilder.build(Configuration.apply(), rows)
-        }
-
-        aiLists.iterator
-      }
-      .flatMap { case ((key, bucket), lists) =>
-        lists.map(list => (key, bucket, list))
-      }
-      .flatMap { case (key, bucket, list) =>
-        val lookupCount: Long = queryGroupsSizesBroadcast.value.getOrElse(key, 1)
-        (0 to (lookupCount / configuration.thresholdSaltQuery).toInt)
-          .toArray
-          .map(salt => (key, bucket, salt, list))
-      }
-      .toDF("key", "__bucket", "__salt", "ailist")
-  }
-
-  private def prepareRankedQuery(fullQueryDF: DataFrame, databaseRanks: Map[String, Array[(Int, Long, Long)]]): DataFrame = {
-    import fullQueryDF.sparkSession.implicits._
-
-    val databaseRanksBroadcast =
-      fullQueryDF.sparkSession.sparkContext.broadcast(databaseRanks)
-
-    fullQueryDF
-      .flatMap { row =>
-        databaseRanksBroadcast
-          .value
-          .getOrElse(row.getAs[String]("key"), Array.empty[(Int, Long, Long)])
-          .filter { case (_, minFrom, maxTo) => row.getAs[Long]("from") <= maxTo && row.getAs[Long]("to") >= minFrom }
-          .map { case (bucket, _, _) => (row.getAs[String]("key"), bucket, row.getAs[Int]("__salt"), row.getAs[Long]("from"), row.getAs[Long]("to"))}
-      }
-      .toDF("key", "__bucket", "__salt", "from", "to")
-      .groupBy("key", "__bucket", "__salt")
-      .agg(F.collect_list(F.struct(F.col("from"), F.col("to"))).as("__queries"))
-  }
-
-  private def allPredicate(lhs: DataFrame, rhs: DataFrame, columns: List[String]): Column = {
-    assert(columns.nonEmpty, "Cannot compute all predicate on empty set of columns.")
-
-    columns
-      .map { columnName => lhs.col(columnName) === rhs.col(columnName) }
-      .reduce(_ and _)
-  }
-
-
-  @tailrec
   private def unionAll[T : Encoder](datasets: List[Dataset[T]])(implicit sparkSession: SparkSession): Dataset[T] = datasets match {
     case Nil =>
       sparkSession.createDataset(Seq.empty[T])
@@ -370,47 +322,7 @@ class IntervalJoin(configuration: IntervalJoin.Configuration) extends Serializab
     case head :: Nil =>
       head
 
-    case head :: tail :: others =>
-      unionAll(head.unionByName(tail) :: others)
+    case head :: tail =>
+      head.unionByName(unionAll(tail))
   }
-
-  // -------------------------------------------------------------------------------------------------------------------
-
-  private def addRankBatchColumn(data: DataFrame, groupSizes: Map[String, Long]): DataFrame = {
-    val groupsToSplit = groupSizes
-      .filter { case (_, rowsCount) => rowsCount > configuration.thresholdGroupSplit }
-      .keys.toList
-
-    val rankedDF = data
-      .withColumn("__rank",
-        F
-          .when(F.col("key").isin(groupsToSplit.toArray: _*),
-            F.dense_rank().over(Window.partitionBy("key").orderBy(F.col("from").asc, F.col("to").asc)))
-          .otherwise(F.lit(0))
-      )
-      .withColumn("__bucket", (F.col("__rank") / F.lit(configuration.thresholdGroupSplit)).cast(DataTypes.IntegerType))
-      .drop("__rank")
-
-    rankedDF
-  }
-
-  private def computeGroupsSizes(data: DataFrame): Map[String, Long] = {
-    data
-      .groupBy("key")
-      .agg(F.count("*").as("__lookup_count"))
-      .collect()
-      .map(row => (row.getAs[String]("key"), row.getAs[Long]("__lookup_count")))
-      .toMap
-  }
-
-  private def computeRanks(rankedData: DataFrame): Map[String, Array[(Int, Long, Long)]] = {
-    rankedData
-      .groupBy("key", "__bucket")
-      .agg(F.min("from").as("min_from"), F.max("to").as("max_to"))
-      .collect()
-      .map(row => (row.getAs[String]("key"), row.getAs[Int]("__bucket"), row.getAs[Long]("min_from"), row.getAs[Long]("max_to")))
-      .groupBy { case (key, _, _, _) => key }
-      .map { case (key, values) => (key, values.map { case (_, bucket, from, to) => (bucket, from, to)}) }
-  }
-
 }

@@ -8,6 +8,6 @@ final case class Configuration(
 
 object Configuration {
     def apply(): Configuration =
-        Configuration(24, 16, 100000)
+        Configuration(2, 1, 100000)
 }
 
